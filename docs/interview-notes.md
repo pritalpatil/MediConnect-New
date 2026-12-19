@@ -2,7 +2,7 @@
 
 Questions and answers collected while building MediConnect. Each answer has a **short version** (say this first in an interview) and the **details** (for follow-up questions).
 
-**Topics:** [Docker](#1-docker--docker-compose) · [Spring Data JPA & Hibernate](#2-spring-data-jpa--hibernate) · [Entity design](#3-entity-design) · [Repositories](#4-spring-data-repositories) · [Java](#5-java-fundamentals) · [Project structure](#6-project-structure--practices)
+**Topics:** [Docker](#1-docker--docker-compose) · [Spring Data JPA & Hibernate](#2-spring-data-jpa--hibernate) · [Entity design](#3-entity-design) · [Repositories](#4-spring-data-repositories) · [Java](#5-java-fundamentals) · [Project structure](#6-project-structure--practices) · [REST API design](#7-rest-api-design--dtos) · [Spring core](#8-spring-core--layering) · [Spring Security](#9-spring-security) · [Error handling](#10-error-handling) · [JWT](#11-jwt-authentication) · [Overriding & debugging](#12-java-overriding--debugging)
 
 ---
 
@@ -193,3 +193,219 @@ Spring Boot 3+ (and 4, which this project uses) requires `jakarta.*`. Older tuto
 A commit message format: `type(scope): description`. Types include `feat`, `fix`, `chore`, `docs`, `refactor` and `test`.
 Example: `feat(user): add User entity, Role enum and UserRepository`.
 **Benefits:** a readable history, generated changelogs, and automatic semantic versioning.
+
+---
+
+## 7. REST API Design & DTOs
+
+### Q: Walk me through what happens when a request hits your Spring Boot API. ⭐
+**Short:** Security filters, then DispatcherServlet, then JSON is converted to a DTO, then validation, then controller, service, repository, DB, and back through a response DTO that is converted to JSON.
+
+**Details (MediConnect register flow):**
+1. **Spring Security filter chain** checks whether the URL is allowed (`/api/auth/**` is public).
+2. **DispatcherServlet** (Spring's front controller) finds the handler method from `@RequestMapping` and `@PostMapping`.
+3. **Jackson** turns the JSON body into a `RegisterRequest` record (`@RequestBody`).
+4. **Bean Validation** runs because of `@Valid`. If it fails, the controller is never called and `MethodArgumentNotValidException` is thrown.
+5. The **controller** delegates to the **service**, which applies the business rules (no ADMIN self-registration, no duplicate email, hash the password).
+6. The **repository's `save()`** makes Hibernate run `@PrePersist` and then the `INSERT`. MySQL assigns the id.
+7. The entity is converted to a **response DTO** (`UserResponse.from(user)`), then Jackson turns it into JSON and the status is set (201).
+
+### Q: Why use DTOs instead of returning or accepting entities directly? ⭐
+**Short:** DTOs decouple the API contract from the database model and control exactly what goes in and out.
+
+**Details:**
+1. **No data leaks:** the password hash and internal fields never reach the client, and fields added to the entity later aren't exposed automatically.
+2. **No mass assignment:** a client can't set `id`, `role` or `createdAt` by sending extra JSON fields.
+3. **Decoupling:** renaming a DB column doesn't break API clients.
+4. **No lazy-loading or recursion problems** during JSON serialization.
+5. **One DTO per use case:** e.g. `UserResponse` (public, minimal) vs `UserProfileResponse` (the owner's own view, including phone).
+
+**Principle: data minimization.** Return only what the screen needs, especially personal data (phone, medical info) in a healthcare app.
+
+### Q: What is a Java record, and why use it for DTOs?
+**Short:** An immutable data carrier. The constructor, accessors, `equals`, `hashCode` and `toString` are generated.
+
+**Details:** `record UserResponse(Long id, String email) {}`. The accessors are `id()` and `email()`, with no `get` prefix. Records are immutable, which suits DTOs (data in transit shouldn't change). **They are not suitable for JPA entities**, because entities need a no-args constructor and mutable fields.
+
+### Q: What is a static factory method like `UserResponse.from(user)`?
+**Short:** A static method that creates an instance. Here it holds the entity-to-DTO mapping in one place.
+
+**Benefits:** it has a descriptive name, the mapping logic is reused by every endpoint, and a new field means one change instead of many. At larger scale, teams use **MapStruct** to generate these mappers.
+
+### Q: Which HTTP status codes do you use, and when? ⭐
+| Situation | Status |
+|---|---|
+| Resource created (register, booking) | **201 Created** |
+| Successful read | **200 OK** |
+| Successful delete or cancel with no body | **204 No Content** |
+| Invalid input or validation failed | **400 Bad Request** |
+| Not authenticated (no or invalid token) | **401 Unauthorized** |
+| Authenticated but not allowed (patient calling an admin API) | **403 Forbidden** |
+| Resource doesn't exist | **404 Not Found** |
+| Conflicts with existing state (duplicate email, slot taken) | **409 Conflict** |
+| Unexpected server bug | **500 Internal Server Error** |
+
+**Common trap:** 401 means "who are you?", and 403 means "I know who you are, but you can't do this".
+
+---
+
+## 8. Spring Core & Layering
+
+### Q: Why split the code into controller, service and repository? ⭐
+**Short:** Separation of concerns. The controller handles HTTP, the service holds business logic, and the repository handles data access.
+
+**Details:** Thin controller, fat service. The service can be reused (by an admin endpoint, a Kafka consumer or a scheduled job) and unit-tested without HTTP. The repository can be mocked in service tests.
+
+### Q: Constructor injection vs field injection (`@Autowired` on fields)? ⭐
+**Short:** Prefer constructor injection: dependencies can be `final`, it's testable without Spring, and failures happen at startup.
+
+**Details:**
+1. `final` fields make dependencies immutable.
+2. Tests can do `new AuthService(mockRepo, mockEncoder)` without a Spring context.
+3. A missing bean fails at startup instead of causing a `NullPointerException` at runtime.
+4. A constructor with many parameters makes a class that does too much easy to spot.
+
+In this project, Lombok's `@RequiredArgsConstructor` generates the constructor for every `final` field.
+
+### Q: What do `@Configuration` and `@Bean` do?
+**Short:** `@Configuration` marks a class that defines beans. Each `@Bean` method's return value is created once by Spring and injected wherever it's needed.
+
+**Real bug from this project:** `filterChain()` was missing `@Bean`, so Spring never called it and silently used its **default** security, which blocked everything with 401 Basic auth. The clue was a `JSESSIONID` cookie appearing even though the config said `STATELESS`. **Lesson:** a method without `@Bean` in a `@Configuration` class is just an ordinary method that nothing calls.
+
+### Q: `org.springframework.transaction.annotation.Transactional` vs `jakarta.transaction.Transactional`?
+**Short:** Use Spring's in Spring apps. Both work for basic cases, but only Spring's supports `readOnly`, `isolation`, `propagation`, `rollbackFor` and `timeout`.
+
+**Related gotcha:** by default, `@Transactional` rolls back only on **unchecked** exceptions (`RuntimeException`) and errors, not checked exceptions, unless you set `rollbackFor`.
+
+### Q: Why normalize input like email (`toLowerCase().trim()`), and where?
+**Short:** So `Test@Mail.com` and `test@mail.com` are the same user. Normalize **once** at the entry point, then use that single value everywhere.
+
+**Real bug from this project:** the duplicate check used the raw email while the save used the normalized one, so a differently-cased duplicate got past the check and hit the DB constraint (an ugly 500).
+
+---
+
+## 9. Spring Security
+
+### Q: What is the SecurityFilterChain?
+**Short:** An ordered chain of servlet filters that every request passes through before reaching the DispatcherServlet. It handles authentication, authorization, CSRF, sessions and so on.
+
+`authorizeHttpRequests` rules are evaluated **in order, first match wins**, so put specific rules (`/api/auth/**` permitAll) before general ones (`anyRequest().authenticated()`).
+
+### Q: Why disable CSRF in a JWT API? ⭐
+**Short:** CSRF exploits the browser sending **cookies** automatically. A JWT sent in the `Authorization` header is never attached automatically, so a CSRF attack has nothing to use.
+
+**Caveat:** if the JWT is stored in a cookie, CSRF protection must be turned back on, for example with SameSite cookies plus CSRF tokens.
+
+### Q: What does `SessionCreationPolicy.STATELESS` mean?
+**Short:** The server creates no HTTP session (no `JSESSIONID`). Every request must authenticate itself, e.g. with a JWT.
+
+**Why it matters:** any server instance can handle any request without sticky sessions or shared session storage, so it **scales horizontally**.
+
+### Q: Why BCrypt for passwords instead of SHA-256 or MD5? ⭐
+**Short:** BCrypt is deliberately **slow**, with an adjustable cost, and **salted**. Fast hashes let attackers test billions of guesses per second.
+
+**Details:**
+- **Salt:** a random value per password, so identical passwords produce different hashes and precomputed rainbow tables are useless.
+- **Cost factor:** `$2a$10$...` means 2¹⁰ rounds. Raise it as hardware gets faster.
+- Hash format: `$2a$` (algorithm), `10$` (cost), then 22 characters of salt, then the hash.
+- **Alternatives:** Argon2 (memory-hard, the modern recommendation) and PBKDF2. Never use MD5 or SHA-1/256 alone for passwords.
+- Use `passwordEncoder.matches(raw, hash)` to check a password. You never "decrypt" a hash.
+
+### Q: How do you stop users registering themselves as ADMIN?
+**Short:** Validate on the server in the service layer. Reject privileged roles in self-registration, and create admins only through a protected admin flow or a seed script.
+
+Trusting a role sent by the client is a **privilege escalation** bug (related to mass assignment).
+
+---
+
+## 10. Error Handling
+
+### Q: How do you handle exceptions globally in Spring Boot? ⭐
+**Short:** With a `@RestControllerAdvice` class containing `@ExceptionHandler` methods, one per exception type, each returning a consistent error body.
+
+**Details (MediConnect):**
+| Exception | Status |
+|---|---|
+| `EmailAlreadyExistsException` (custom) | 409 |
+| `MethodArgumentNotValidException` (failed `@Valid`) | 400, with a per-field `errors` map |
+| `IllegalArgumentException` (business rule) | 400 |
+| `HttpMessageNotReadableException` (bad JSON, invalid enum) | 400 |
+| `Exception` (catch-all) | 500, generic message, full details logged on the server |
+
+Spring picks the **most specific** matching handler, so the catch-all `Exception` handler only runs when nothing else matches.
+
+### Q: What is `ProblemDetail`?
+**Short:** Spring's built-in implementation of **RFC 9457** (formerly 7807), the standard JSON error format: `type`, `title`, `status`, `detail`, `instance`, plus custom properties via `setProperty`.
+
+**Why it's useful:** every error has the same shape, so the frontend can handle all errors with one piece of code.
+
+### Q: Why return a generic message for 500 errors?
+**Short:** Exception messages and stack traces can leak internals (SQL, table names, file paths, library versions) that help attackers. Log the details on the server and show the client a generic message.
+
+### Q: Your API returned 403 with an empty body for a validation error. Why? ⭐ (real bug from this project)
+**Short:** The exception wasn't handled, so Spring Boot forwarded the request to `/error`. `/error` wasn't in `permitAll()`, so Spring Security blocked the error page itself, and the real 400 or 409 was hidden behind a 403.
+
+**Fix:** handle exceptions in `@RestControllerAdvice`, **and** add `/error` to `permitAll()` as a safety net.
+
+### Q: Checked vs unchecked exceptions: why does `EmailAlreadyExistsException` extend `RuntimeException`?
+**Short:** Unchecked exceptions don't need `throws` declarations everywhere, they trigger `@Transactional` rollback by default, and they're caught centrally by the global handler. Business errors in Spring apps are typically unchecked.
+
+---
+
+## 11. JWT Authentication
+
+### Q: What is a JWT, and what is inside it? ⭐
+**Short:** A signed token with three parts, `header.payload.signature`. The payload carries claims such as user id, role and expiry.
+
+**Details:** The payload is only Base64-encoded, so anyone can read it. Never put secrets in it. The signature proves that nobody changed it: editing `PATIENT` to `ADMIN` makes the signature check fail.
+
+### Q: Walk me through JWT authentication in your project. ⭐
+1. The user logs in, and the server checks the password with `passwordEncoder.matches()`.
+2. The server returns a signed JWT that expires after 1 hour.
+3. The client sends `Authorization: Bearer <token>` with each request.
+4. `JwtAuthenticationFilter` verifies the signature and expiry, then stores an `AuthUser` in the `SecurityContextHolder`.
+5. Spring Security applies the access rules, and the controller reads the caller with `@AuthenticationPrincipal`.
+
+### Q: Why extend `OncePerRequestFilter`?
+**Short:** It makes sure the filter logic runs only once per request, even if the request is forwarded internally. We override `doFilterInternal`.
+
+### Q: Why does the filter continue the chain when the token is bad?
+**Short:** The filter only identifies the caller. The authorization rules decide who gets in. Public URLs still work, and protected ones return 401.
+
+### Q: Why use `addFilterBefore`?
+**Short:** The caller must be known before Spring Security checks the authorization rules, so the JWT filter has to run earlier in the chain.
+
+### Q: Why is there no `@Component` on the filter?
+**Short:** Spring Boot also registers every `Filter` bean with the servlet container, outside the security chain. Creating it inside `SecurityConfig` keeps it only where we want it.
+
+### Q: An admin changes a user's role while their token is still valid. What happens? ⭐
+**Short:** The old role keeps working until the token expires, because the server trusts the token and doesn't check the database.
+
+**Ways to handle it:** short-lived access tokens with refresh tokens, a token blacklist in Redis, or a token version stored on the user. Each check adds a lookup, so it trades some statelessness for control.
+
+### Q: Why does login give the same error for an unknown email and a wrong password?
+**Short:** Different messages would let an attacker find out which emails are registered (**user enumeration**).
+
+### Q: Why `GET /users/me` instead of `GET /users/{id}`?
+**Short:** The id comes from the verified token, so a user can't change the URL to read someone else's data. That bug is called **IDOR** (insecure direct object reference).
+
+### Q: How do you manage secrets? (real mistake from this project)
+**Short:** Keep them out of Git and pass them in as environment variables (`jwt.secret=${JWT_SECRET}`) or through a secrets manager.
+
+**What happened:** the first JWT secret was committed. Deleting it from the file isn't enough, because it stays in Git history. The fix was to **replace the key**, which makes the leaked one useless.
+
+---
+
+## 12. Java: Overriding & Debugging
+
+### Q: Overriding vs overloading? ⭐
+| | Overriding | Overloading |
+|---|---|---|
+| Parameters | Same | Different |
+| Where | Child class replaces a parent method | Usually the same class |
+| Chosen at | Runtime | Compile time |
+
+`@Override` makes the compiler check that the parent method really exists, so typos are caught.
+
+### Q: How do you read a long stack trace?
+**Short:** Start from the last `Caused by:`, which is usually the root cause. For example, "Unable to determine Dialect" was really "Connection refused", because the MySQL container was stopped.

@@ -2,7 +2,7 @@
 
 Questions and answers collected while building MediConnect. Each answer has a **short version** (say this first in an interview) and the **details** (for follow-up questions).
 
-**Topics:** [Docker](#1-docker--docker-compose) · [Spring Data JPA & Hibernate](#2-spring-data-jpa--hibernate) · [Entity design](#3-entity-design) · [Repositories](#4-spring-data-repositories) · [Java](#5-java-fundamentals) · [Project structure](#6-project-structure--practices) · [REST API design](#7-rest-api-design--dtos) · [Spring core](#8-spring-core--layering) · [Spring Security](#9-spring-security) · [Error handling](#10-error-handling) · [JWT](#11-jwt-authentication) · [Overriding & debugging](#12-java-overriding--debugging)
+**Topics:** [Docker](#1-docker--docker-compose) · [Spring Data JPA & Hibernate](#2-spring-data-jpa--hibernate) · [Entity design](#3-entity-design) · [Repositories](#4-spring-data-repositories) · [Java](#5-java-fundamentals) · [Project structure](#6-project-structure--practices) · [REST API design](#7-rest-api-design--dtos) · [Spring core](#8-spring-core--layering) · [Spring Security](#9-spring-security) · [Error handling](#10-error-handling) · [JWT](#11-jwt-authentication) · [Overriding & debugging](#12-java-overriding--debugging) · [Relationships, search & performance](#13-relationships-search--performance-doctor-module)
 
 ---
 
@@ -409,3 +409,53 @@ Spring picks the **most specific** matching handler, so the catch-all `Exception
 
 ### Q: How do you read a long stack trace?
 **Short:** Start from the last `Caused by:`, which is usually the root cause. For example, "Unable to determine Dialect" was really "Connection refused", because the MySQL container was stopped.
+
+---
+
+## 13. Relationships, Search & Performance (Doctor module)
+
+### Q: Why a separate `doctors` table instead of more columns in `users`?
+**Short:** Specialty, city and fee apply only to doctors, so in `users` they would be empty for every patient. A separate table linked by `user_id` keeps both tables clean.
+
+### Q: What does `@JoinColumn(name = "user_id", unique = true)` do?
+**Short:** It adds a foreign key column pointing to `users.id`. `unique = true` makes the database allow only one doctor profile per user.
+
+### Q: LAZY vs EAGER loading? ⭐
+**Short:** LAZY loads related data when it is first used. EAGER loads it every time. Prefer LAZY, and fetch extra data only in the queries that need it.
+
+**Trap:** `@OneToOne` and `@ManyToOne` are EAGER by default, so set `fetch = FetchType.LAZY` yourself.
+
+### Q: Tell me about a performance problem you fixed. ⭐ (real example from this project)
+**Short:** Doctor search had an N+1 problem. Three doctors took 4 queries: 1 for the list and 1 per doctor to get the name from `users`. Adding `@EntityGraph(attributePaths = "user")` made Hibernate use a JOIN, which brought it down to 1.
+
+**Follow-up, "Why not use EAGER?"** It loads the user even when it isn't needed, and queries built from method names can still run one extra query per row.
+
+### Q: How does pagination work in Spring Data? ⭐
+**Short:** The client sends `page`, `size` and `sort`. Spring puts them in a `Pageable`, and the repository returns a `Page` with the rows and the totals.
+
+**Details:** The SQL uses `LIMIT` and `OFFSET`, plus a `COUNT` query when the total isn't already known.
+**Follow-up:** a large `OFFSET` is slow, because MySQL reads and throws away all the skipped rows. For very deep pages, use keyset (cursor) pagination: `WHERE id > last_seen_id LIMIT 10`.
+
+### Q: How does the index on `(specialty, city)` help? ⭐
+**Short:** MySQL goes straight to the matching rows instead of reading the whole table.
+
+**Leftmost prefix rule:** this index helps searches on `specialty`, or on `specialty` and `city` together, but not on `city` alone.
+**Cost:** every index makes inserts and updates a little slower and takes up space.
+
+### Q: Why `BigDecimal` for money?
+**Short:** `double` can't store many decimal values exactly (`0.1 + 0.2` gives `0.30000000000000004`). `BigDecimal` is exact.
+
+### Q: How do you restrict an API to one role? ⭐
+**Short:** With `@PreAuthorize("hasRole('DOCTOR')")` on the method and `@EnableMethodSecurity` on the configuration class.
+
+**Trap:** without `@EnableMethodSecurity`, `@PreAuthorize` is silently ignored, so always test with a user who should be refused.
+
+### Q: `findById` vs `getReferenceById`?
+**Short:** `findById` runs a query and returns an `Optional`. `getReferenceById` returns a stand-in holding only the id, and loads the row when another field is used. It's handy for setting a foreign key.
+
+### Q: `@RequestParam` vs `@RequestBody` vs `@PathVariable`?
+| Annotation | Reads from | Used for |
+|---|---|---|
+| `@RequestParam` | `?city=Pune` | Searching, filtering, paging |
+| `@RequestBody` | JSON body | Creating or updating |
+| `@PathVariable` | `/doctors/5` | Choosing one item |

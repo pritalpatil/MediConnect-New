@@ -2,7 +2,7 @@
 
 Questions and answers collected while building MediConnect. Each answer has a **short version** (say this first in an interview) and the **details** (for follow-up questions).
 
-**Topics:** [Docker](#1-docker--docker-compose) · [Spring Data JPA & Hibernate](#2-spring-data-jpa--hibernate) · [Entity design](#3-entity-design) · [Repositories](#4-spring-data-repositories) · [Java](#5-java-fundamentals) · [Project structure](#6-project-structure--practices) · [REST API design](#7-rest-api-design--dtos) · [Spring core](#8-spring-core--layering) · [Spring Security](#9-spring-security) · [Error handling](#10-error-handling) · [JWT](#11-jwt-authentication) · [Overriding & debugging](#12-java-overriding--debugging) · [Relationships, search & performance](#13-relationships-search--performance-doctor-module)
+**Topics:** [Docker](#1-docker--docker-compose) · [Spring Data JPA & Hibernate](#2-spring-data-jpa--hibernate) · [Entity design](#3-entity-design) · [Repositories](#4-spring-data-repositories) · [Java](#5-java-fundamentals) · [Project structure](#6-project-structure--practices) · [REST API design](#7-rest-api-design--dtos) · [Spring core](#8-spring-core--layering) · [Spring Security](#9-spring-security) · [Error handling](#10-error-handling) · [JWT](#11-jwt-authentication) · [Overriding & debugging](#12-java-overriding--debugging) · [Relationships, search & performance](#13-relationships-search--performance-doctor-module) · [Booking & concurrency](#14-booking--concurrency-appointment-module)
 
 ---
 
@@ -459,3 +459,52 @@ Spring picks the **most specific** matching handler, so the catch-all `Exception
 | `@RequestParam` | `?city=Pune` | Searching, filtering, paging |
 | `@RequestBody` | JSON body | Creating or updating |
 | `@PathVariable` | `/doctors/5` | Choosing one item |
+
+---
+
+## 14. Booking & Concurrency (Appointment module)
+
+### Q: How do you stop two patients from booking the same slot? ⭐⭐
+**Short:** With optimistic locking: a `@Version` column on the slot. The UPDATE includes `WHERE version = ?`. If someone else changed the row first, 0 rows match, Hibernate throws an exception, and we return 409.
+
+**Details:**
+- SQL: `UPDATE time_slots SET status='BOOKED', version=1 WHERE id=5 AND version=0`
+- Spring wraps the failure as `OptimisticLockingFailureException`, which `GlobalExceptionHandler` maps to **409 Conflict**.
+- Tested: 10 races of two simultaneous bookings gave exactly one 201 and one 409 each time, and the database never had a slot with two bookings.
+
+### Q: Optimistic vs pessimistic locking? ⭐
+| | Optimistic (`@Version`) | Pessimistic (`SELECT ... FOR UPDATE`) |
+|---|---|---|
+| How | Check at save time that nobody changed the row | Lock the row while reading it |
+| Best when | Conflicts are rare (booking a slot) | Conflicts are frequent (one hot counter) |
+| Cost | Loser must retry or show an error | Others wait, so throughput is lower and deadlocks are possible |
+
+### Q: If you already check `status == AVAILABLE`, why do you need `@Version`? ⭐
+**Short:** Two requests can pass the `if` at the same moment, because both read AVAILABLE before either writes. The `if` handles the normal case; `@Version` handles the race. This is the **check-then-act** problem.
+
+### Q: Tell me about a concurrency bug you found. ⭐⭐ (real story from this project)
+**Short:** My race test returned a **deadlock (500)** instead of 409. Inserting the appointment ran first and put a shared lock on the slot row (through the foreign key), so both transactions held that lock and then waited on each other to UPDATE the slot. I fixed it with `saveAndFlush(slot)` before the insert, so the versioned UPDATE runs first and the loser gets a clean 409.
+
+**Why the order was wrong:** `IDENTITY` ids make `save()` INSERT straight away, while dirty-checked updates run only at commit.
+**Lesson:** the order of SQL statements matters for locking; test concurrency for real, not just in theory.
+
+### Q: What is dirty checking?
+**Short:** Inside a `@Transactional` method, Hibernate remembers every entity it loaded. At commit it compares them and runs UPDATEs for the changed ones automatically, so no `save()` call is needed.
+**Use `saveAndFlush`** when you need the SQL to run *now* (for example, to control order or to catch an error at that point).
+
+### Q: Why return 404 (not 403) when a user touches someone else's appointment? ⭐
+**Short:** A 403 confirms the resource exists. A 404 reveals nothing. This prevents **IDOR** (Insecure Direct Object Reference) and id-guessing.
+**In code:** `findById(id).filter(a -> a.getPatient().getId().equals(userId)).orElseThrow(NotFound)`.
+
+### Q: Why `/doctors/me/slots` instead of `/doctors/{id}/slots` for creating slots?
+**Short:** The doctor comes from the JWT, not the URL, so a doctor can't create slots in another doctor's calendar by changing an id.
+
+### Q: Why does `ddl-auto=update` cause problems?
+**Short:** It only **adds** tables and columns; it never changes or removes existing ones. Our `appointments.id` was created without `AUTO_INCREMENT` and stayed that way after the Java code was fixed.
+**In production:** use migration tools (**Flyway** or **Liquibase**) with versioned SQL scripts, and `ddl-auto=validate`.
+
+### Q: Why is cancel a `PATCH` and not a `DELETE`?
+**Short:** We change the appointment's status and keep the record for history and audit. `DELETE` would remove it.
+
+### Q: Why does Spring wrap database exceptions (`DataAccessException`)?
+**Short:** So your code depends on Spring's generic exceptions (`OptimisticLockingFailureException`, `CannotAcquireLockException`), not on MySQL or Hibernate classes. If you switch database or ORM, your handlers still work.

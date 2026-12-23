@@ -1,5 +1,7 @@
 package com.mediconnect.mediconnect.doctor;
 
+import java.util.Optional;
+
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.EntityGraph;
@@ -14,4 +16,5 @@ public interface DoctorRepository extends JpaRepository<Doctor, Long>{
     @EntityGraph(attributePaths = "user")
     Page<Doctor> findBySpecialtyAndCity(Specialty specialty, String city, Pageable pageable);
     
+    Optional<Doctor> findByUserId(Long userId);
 }
